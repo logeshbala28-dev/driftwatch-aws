@@ -1,140 +1,137 @@
 # DriftWatch AWS
 
-**Detect, auto-fix and visualize risky configuration drift in AWS — built with AWS-native services and Grafana.**
+**Detect, auto-fix and visualize risky configuration drift in AWS — built with AWS-native services, Grafana and Prometheus.**
 
-> Status: 🚧 In progress — Session 1 of 6 (account setup)
+> Status: ✅ Complete — built and tested 15–17 December 2026
+
+![DriftWatch dashboard](screenshots/01-grafana-dashboard.png)
 
 ---
 
 ## The problem
 
-Configuration drift happens when settings in a live system change outside the approved process — and nobody notices until something breaks or leaks.
-
-Typical examples:
+Configuration drift happens when a live setting is changed outside the approved process and nobody notices until something breaks or leaks:
 
 - SSH (port 22) opened to the whole internet "for 5 minutes" and never closed
-- An S3 bucket made public to share a single file
+- An S3 bucket made public to share one file
 - Logging turned off during troubleshooting, leaving no record when an incident happens
 
-Recent large outages (for example, the November 2026 FAA ground stop) involved settings that were enabled when they shouldn't have been, and took hours to trace. DriftWatch applies the same lesson to a cloud account: **catch risky changes fast, fix the common ones automatically, and keep a record of who changed what.**
+The November 2026 outage wave (including the FAA ground stop) showed the same pattern at scale: a setting that should not have been enabled, and hours spent finding it. DriftWatch applies that lesson to an AWS account: **catch risky changes in minutes, fix the common ones automatically, alert a human only when automation fails, and keep a record of who changed what.**
 
-## What DriftWatch does
+## Results (measured, from CloudWatch Logs)
 
-| Without DriftWatch | With DriftWatch |
-|---|---|
-| Drift found days later, or after a breach | Detected within minutes |
-| Someone fixes it manually | Common issues fixed automatically |
-| "Who changed this?" is unknown | CloudTrail shows who, what and when |
-| No visibility | Grafana dashboard of drift trends |
-| Hard to prove compliance | Audit trail of every change and fix |
+| Test | Drift caused | Detected | Back to compliant | Total |
+|---|---|---|---|---|
+| SSH opened to `0.0.0.0/0` | 01:10 | 01:13:08 | 01:15:26 | ~5.5 min |
+| S3 bucket made public | 01:45 | 01:46:07 | 01:49:18 | ~4 min |
+| Auto-fix disabled (failure test) | 11:50 | 11:50:53 | — | Grafana alert fired after 10 min (12:10:20) |
+| Prometheus target stopped | 12:42 | 12:42:25 | — | Grafana alert fired in ~2 min |
+
+- The SSH remediation runbook itself ran in **7 seconds**.
+- Dashboard over the test period: **4 drift events detected, 4 fixed, 0 open**.
+- Times are CST, 16–17 December 2026. Full timeline: [`docs/postmortems/`](docs/postmortems/).
 
 ## Architecture
 
-```
-Risky change (e.g. SSH opened to 0.0.0.0/0)
-        │
-        ▼
-CloudTrail + AWS Config ── record who changed what
-        │
-        ▼
-AWS Config rule ── flags resource as NON_COMPLIANT
-        │
-        ▼
-SSM remediation runbook ── reverts the change automatically
-        │
-        ▼
-EventBridge ── routes compliance-change events
-        │
-        ├──► SNS ── email alert
-        │
-        └──► CloudWatch Logs ──► Grafana (Docker) ── dashboard + alerts
+```mermaid
+flowchart LR
+    A[Risky change<br/>e.g. SSH open to 0.0.0.0/0] --> B[CloudTrail<br/>who / what / when]
+    A --> C[AWS Config<br/>records settings]
+    C --> D{Config rule<br/>NON_COMPLIANT?}
+    D -->|yes| E[SSM runbook<br/>auto-fix]
+    E --> C
+    D --> F[EventBridge]
+    F -->|NON_COMPLIANT| G[SNS email]
+    F -->|all changes| H[CloudWatch Logs]
+    H --> I[Grafana dashboard<br/>+ alert if not fixed in 10 min]
+    J[Prometheus + node-exporter] --> I
 ```
 
-Full diagram and explanation: [`docs/architecture.md`](docs/architecture.md)
+| Stage | Service | Name in this project |
+|---|---|---|
+| Record | CloudTrail, AWS Config | `driftwatch-trail`, Config recorder |
+| Detect | AWS Config managed rules | `restricted-ssh`, `s3-bucket-public-read-prohibited`, `cloudtrail-enabled` |
+| Fix | Systems Manager Automation | `AWS-DisableIncomingSSHOnPort22`, `AWS-DisableS3BucketPublicReadWrite` |
+| Alert | EventBridge → SNS | `driftwatch-noncompliant-to-sns` → `driftwatch-alerts` |
+| Store | EventBridge → CloudWatch Logs | `driftwatch-compliance-to-logs` → `/aws/events/driftwatch` |
+| Show | Grafana (Docker) | `DriftWatch` dashboard + 2 alert rules |
+| Self-monitor | Prometheus + node-exporter (Docker) | `Prometheus target down` alert |
+
+Details: [`docs/architecture.md`](docs/architecture.md)
 
 ## Drift rules
 
-| Rule (AWS-managed) | What it catches | Auto-fix |
+| Rule | Catches | Response |
 |---|---|---|
-| `restricted-ssh` | Security group allows SSH from `0.0.0.0/0` | Remove the open SSH rule |
-| `s3-bucket-public-read-prohibited` | S3 bucket readable by the public | Block public access |
-| `cloudtrail-enabled` | CloudTrail turned off | Alert (manual review) |
+| `restricted-ssh` | Security group allows SSH from `0.0.0.0/0` | Auto-fix: remove the rule |
+| `s3-bucket-public-read-prohibited` | Bucket readable by the public | Auto-fix: enable Block Public Access (ignore public ACLs and policies) |
+| `cloudtrail-enabled` | CloudTrail turned off | Alert only — a human should ask why logging stopped |
 
-Details, reasoning and remediation for each rule: [`config-rules/rules.md`](config-rules/rules.md)
+Details: [`config-rules/rules.md`](config-rules/rules.md)
 
-## Tech stack
+## Screenshots
 
-| Tool | Role |
-|---|---|
-| AWS CloudTrail | Audit log of every API change |
-| AWS Config | Records resource settings and evaluates drift rules |
-| AWS Systems Manager (SSM) | Auto-remediation runbooks |
-| Amazon EventBridge | Routes compliance events |
-| Amazon SNS | Email alerts |
-| Amazon CloudWatch Logs | Stores drift events for the dashboard |
-| Grafana OSS (Docker) | Dashboard and alerting |
-| Git + GitHub | Version control and documentation |
+| Drift detected | Auto-fixed by AWS Config | Security group after fix |
+|---|---|---|
+| ![](screenshots/04-ssh-drift-detected.png) | ![](screenshots/05-auto-remediation-by-config.png) | ![](screenshots/06-ssh-rule-removed.png) |
 
-## Dashboard
+| Root cause found in CloudTrail | Compliance timeline | Alert firing |
+|---|---|---|
+| ![](screenshots/07-cloudtrail-root-cause.png) | ![](screenshots/08-compliance-timeline.png) | ![](screenshots/09-alert-firing.png) |
 
-_Screenshot coming in Session 4._
+| All rules compliant | Prometheus targets | Host metrics (dashboard 1860) |
+|---|---|---|
+| ![](screenshots/03-config-rules-compliant.png) | ![](screenshots/10-prometheus-targets.png) | ![](screenshots/11-node-exporter-dashboard.png) |
 
-Planned panels:
+## Troubleshooting stories
 
-- Drift events over time
-- Rules that break most often
-- Auto-fixed vs. still open
-- Who made the change (from CloudTrail)
-- Time from drift to fix
+1. **Auto-fix failed on the first test.** CloudTrail showed `StartAutomationExecution` failing with `InvalidAutomationExecutionParametersException`. A manual SSM run with the same role succeeded in 7 seconds, proving the role and runbook were fine. Root cause: invalid remediation parameters; re-entering them fixed it.
+2. **A Config rule evaluated "successfully" but showed no results.** AWS CLI in CloudShell confirmed zero stored evaluations. Root cause: the recorder did not include `AWS::CloudTrail::Trail`. Adding it fixed the rule.
+3. **A permission the tests never used.** Reading the runbook code showed it calls `ec2:GetManagedPrefixListEntries`; added before it could break a real fix.
+4. **Monitoring bugs found while testing alerts.** A panel with no log group showed a misleading "0", and a 10-minute alert window could never fire because Config logs only state *changes*. Both fixed and documented.
 
-## Results
-
-_To be filled in after testing (Session 3). Only measured values._
-
-| Test scenario | Detected after | Fixed after | Alert received |
-|---|---|---|---|
-| SSH opened to 0.0.0.0/0 | — | — | — |
-| S3 bucket made public | — | — | — |
-| CloudTrail stopped | — | — | — |
-
-## Postmortems
-
-Write-ups of simulated incidents: [`docs/postmortems/`](docs/postmortems/)
+Postmortems: [`docs/postmortems/`](docs/postmortems/)
 
 ## How to run it
 
-1. Follow the console setup guide: [`docs/setup-guide.md`](docs/setup-guide.md)
-2. Start Grafana locally:
+1. Build the AWS side: [`docs/setup-guide.md`](docs/setup-guide.md)
+2. Start the local monitoring stack:
    ```bash
    cd grafana
    docker compose up -d
    ```
-3. Open `http://localhost:3000` and import `grafana/dashboards/driftwatch.json`
+3. Grafana: `http://localhost:3000` · Prometheus: `http://localhost:9090`
+4. In Grafana, add a CloudWatch data source (read-only IAM user, region `us-east-2`) and a Prometheus data source (`http://prometheus:9090`).
+5. Import `grafana/dashboards/driftwatch.json` and choose your CloudWatch data source. Replace `<ACCOUNT_ID>` in the log group ARNs with your account ID.
 
 ## Cost and security
 
-- Runs in a single region: `us-east-2` (Ohio)
-- A $10 AWS Budget alert is configured
+- Single region (`us-east-2`); $10 AWS Budget alert; month-to-date spend stayed around $0.02
 - No EC2 instances, load balancers or NAT Gateways
-- AWS Config records only security groups, S3 buckets and IAM users
-- Grafana uses a read-only IAM user (`CloudWatchReadOnlyAccess`)
-- No AWS keys or secrets are stored in this repository
+- Config records only 4 resource types (security groups, S3 buckets, IAM users, CloudTrail trails)
+- Remediation role is least-privilege: it can only remove inbound rules and enable Block Public Access
+- Grafana uses a separate read-only IAM user (`CloudWatchReadOnlyAccess`)
+- No keys or secrets in this repo (`.gitignore` blocks key files, `.env`, CSVs); account ID replaced with `<ACCOUNT_ID>`
 
 ## Limitations and trade-offs
 
-- Auto-remediation can undo a legitimate change; in a real company, critical resources would need an approval step or an exception list.
-- AWS Config evaluates after a change happens — it detects drift, it does not prevent it. Prevention would need IAM policies or Service Control Policies.
-- This is a single-account lab. At company scale, AWS Security Hub, AWS Control Tower or a CSPM platform would aggregate findings across many accounts.
+- **Detects, does not prevent.** Config acts after a change. Prevention needs IAM/SCP guardrails or account-level S3 Block Public Access.
+- **Auto-fix can undo legitimate changes.** In a real company, critical resources need exceptions or an approval step.
+- **AWS control plane only.** Changes inside servers (files, services) are not seen.
+- **Single account and region.** At scale, AWS Security Hub, Control Tower or a CSPM platform would aggregate findings.
+- **Grafana cannot alert on itself being down** ("who watches the watcher"). Prometheus or an external check should watch Grafana in production.
+- **Grafana email is not configured** (no SMTP); alert emails come from AWS SNS.
+- **node-exporter on macOS** reports Docker Desktop's Linux VM, not macOS itself; root filesystem metrics are unavailable.
 
 ## Roadmap
 
-- [x] Plan and architecture
-- [X] Session 1 — Account setup (MFA, IAM admin, budget, CloudTrail, AWS Config)
-- [ ] Session 2 — Config rules + auto-remediation + SNS alerts
-- [ ] Session 3 — Break it on purpose and measure
-- [ ] Session 4 — Grafana in Docker + dashboard
-- [ ] Session 5 — Grafana alerts + dashboard export
-- [ ] Session 6 — Postmortem, screenshots, final write-up
+- [x] Account setup, rules, auto-remediation, alerts
+- [x] Drift tests with measured results
+- [x] Grafana dashboard + "drift not fixed" alert
+- [x] Prometheus + node-exporter + "target down" alert
+- [ ] Custom SSM runbook (e.g. full S3 cleanup or RDP 3389)
+- [ ] Same pattern on Azure (Azure Policy)
+- [ ] DriftWatch for Kubernetes (Argo CD + Kyverno)
 
 ## Author
 
