@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# DriftWatch - never commit secrets or local data
+*.csv
+*accessKeys*
+.env
+.aws/
+grafana-data/
